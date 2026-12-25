@@ -1,0 +1,3 @@
+# Lets the logged in user access the Traktor Kontrol X1 Mk1, so x1-mk1-usb2midi doesn't have to run as root.
+# Must be sorted before 73-seat-late.rules, which is the one handling "uaccess".
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="17cc", ATTR{idProduct}=="2305", TAG+="uaccess"
