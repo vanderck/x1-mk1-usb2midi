@@ -66,6 +66,16 @@ If you want to do your own mapping, you can simply use the "Learn" feature of Tr
 
 **🫵 Your feedback is essential to enhance/fix this app. Feel free to report any feedback or any issue you could encounter in the [discussions tab](https://github.com/Opa-/x1-mk1-usb2midi/discussions) or the [issues tab](https://github.com/Opa-/x1-mk1-usb2midi/issues).**
 
+### Set up dj
+
+[dj](https://github.com/vanderck/dj) has a ready-made mapping for one X1 Mk1, on decks 1 and 2:
+
+1. Start this app with the X1 Mk1 plugged in, then dj.
+2. In dj, open Menu > MIDI mapping…, and click on "Traktor Kontrol X1 MK1".
+3. In dj's settings, select the serial number of the X1 Mk1 as the MIDI output, so its LEDs follow dj.
+
+What each control does is described in the README of dj.
+
 ## Install (Linux)
 
 This tool can be used to run the X1 MK1 with Linux.
@@ -97,6 +107,13 @@ What each control sends is defined in `board.yml`. It is searched in the `Resour
 | `Hotcue`  | Same as `Hold`, but only when the HOTCUE mode is on                                    |
 | `Knob`    | Its position, from 0 to 127                                                            |
 | `Encoder` | 1 for each step clockwise, 127 for each step counterclockwise (`7Fh/01h` in Traktor)   |
+
+LEDs can be controlled in two ways:
+
+- on the MIDI control of their button (e.g. Ch01.CC.040 for PLAY of deck A), which is what most softwares do. 0 is dim, and anything else is bright
+- on channel 3 with their `write_idx` (Ch03.CC.024 for the same one), from 0 (off) to 127 (bright). This is what the Traktor mapping uses
+
+In HOTCUE mode, LEDs of the hotcues are always on the MIDI control of their button.
 
 Buttons with `hotcue_ignore: true` are disabled when the HOTCUE mode is on. `write_idx` is the LED of the button.
 

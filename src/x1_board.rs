@@ -67,6 +67,8 @@ struct Button {
     is_shift: bool,
     /// MIDI channel on which the press has been sent, as long as its release hasn't been.
     pressed_on: Option<u8>,
+    /// The DJ software sends the state of this button on its own MIDI control.
+    led_follows_host: bool,
 }
 
 struct Knob {
@@ -166,7 +168,7 @@ impl X1mk1Board {
                     if !pressed {
                         if let Some(channel) = button.pressed_on.take() {
                             messages.push([channel, button.midi_ctrl_ch, 0]);
-                            if let Some(led) = button.led {
+                            if let Some(led) = button.led.filter(|_| !button.led_follows_host) {
                                 self.leds[led] = INITIAL_LEDS[led];
                             }
                         }
@@ -224,6 +226,23 @@ impl X1mk1Board {
             MIDI_CHANNEL_LED if (1..LEDS_LEN).contains(&index) => self.leds[index] = value,
             MIDI_CHANNEL_HOTCUE if index < self.leds_hotcue.len() => {
                 self.leds_hotcue[index] = if value != 0 { LED_BRIGHT } else { LED_DIM };
+            }
+            // Many softwares, unlike Traktor, send the state of a button on the MIDI control it is
+            // mapped to. HOTCUE is excluded as its LED shows the mode, which is handled here.
+            MIDI_CHANNEL => {
+                for control in &mut self.controls {
+                    if let Control::Button(button) = control {
+                        let Some(led) = button.led.filter(|_| button.kind != ButtonKind::Hotcue)
+                        else {
+                            continue;
+                        };
+                        if usize::from(button.midi_ctrl_ch) == index && self.hotcue_led != Some(led)
+                        {
+                            self.leds[led] = if value != 0 { LED_BRIGHT } else { LED_DIM };
+                            button.led_follows_host = true;
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -283,6 +302,7 @@ impl Control {
             hotcue_ignore: yaml.hotcue_ignore,
             is_shift: yaml.name == "SHIFT",
             pressed_on: None,
+            led_follows_host: false,
         }))
     }
 }
@@ -465,6 +485,31 @@ mod tests {
     }
 
     #[test]
+    fn leds_follow_the_midi_control_of_their_button() {
+        let mut board = board();
+        board.handle_midi(&[0xB0, 40, 127]); // PLAY of deck A
+        assert_eq!(board.leds()[24], LED_BRIGHT);
+        board.handle_midi(&[0xB0, 40, 0]);
+        assert_eq!(board.leds()[24], LED_DIM);
+
+        // The software knows better than us whether a LED is on once the button is released
+        board.handle_report(&pressed(&[CUE_A]));
+        board.handle_midi(&[0xB0, 36, 127]);
+        board.handle_report(&pressed(&[]));
+        assert_eq!(board.leds()[22], LED_BRIGHT);
+    }
+
+    #[test]
+    fn hold_buttons_are_dimmed_on_release_when_the_software_uses_led_messages() {
+        let mut board = board();
+        board.handle_report(&pressed(&[CUE_A]));
+        board.handle_midi(&[0xB2, 22, 127]);
+        assert_eq!(board.leds()[22], LED_BRIGHT);
+        board.handle_report(&pressed(&[]));
+        assert_eq!(board.leds()[22], LED_DIM);
+    }
+
+    #[test]
     fn unexpected_midi_messages_are_ignored() {
         let mut board = board();
         for message in [
@@ -474,6 +519,10 @@ mod tests {
             &[0x92, 5, 127],                 // Note
             &[0xF0, 0x7E, 0x00, 0x06, 0xF7], // SysEx
             &[0xB2, 0, 127],                 // Not a LED, but the LED command
+            &[0xB0, 0, 127],                 // A knob
+            &[0xB0, 24, 127],                // A button without LED
+            &[0xB0, 46, 127],                // HOTCUE
+            &[0xB1, 40, 127],                // PLAY with SHIFT
             &[0xB2, 32, 127],
             &[0xB3, 16, 127],
             &[0xB3, 127, 127],
