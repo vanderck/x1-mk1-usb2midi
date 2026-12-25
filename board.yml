@@ -114,7 +114,6 @@ buttons:
     type: "Toggle"
     read_i: 3
     read_j: 0
-    write_idx: 1
     midi_ctrl_ch: 18
   - name: "DECK_A_BUTTON_FX1"
     type: "Toggle"
@@ -137,7 +136,6 @@ buttons:
     type: "Hold"
     read_i: 3
     read_j: 2
-    write_idx: 1
     midi_ctrl_ch: 24
   - name: "DECK_A_BUTTON_IN"
     type: "Toggle"
@@ -205,7 +203,6 @@ buttons:
     type: "Toggle"
     read_i: 3
     read_j: 1
-    write_idx: 1
     midi_ctrl_ch: 19
   - name: "DECK_B_BUTTON_FX1"
     type: "Toggle"
@@ -228,7 +225,6 @@ buttons:
     type: "Hold"
     read_i: 3
     read_j: 3
-    write_idx: 1
     midi_ctrl_ch: 25
   - name: "DECK_B_BUTTON_IN"
     type: "Toggle"

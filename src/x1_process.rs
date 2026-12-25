@@ -1,260 +1,141 @@
+//! USB and MIDI I/O of a controller. What to send is decided by `x1_board.rs`.
+
+use std::error::Error;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use midir::os::unix::{VirtualInput, VirtualOutput};
-use rusb::{Device, DeviceHandle, UsbContext};
+use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
+use rusb::{DeviceHandle, UsbContext};
 
-use crate::conf::YamlConfig;
-use crate::utils::{hex2bin, hex2bool, knob_to_midi};
-use crate::x1_board::{ButtonType, X1mk1Board};
+use crate::x1_board::{X1mk1Board, REPORT_LEN};
 
+const USB_CONFIG: u8 = 1;
+const USB_INTERFACE: u8 = 0;
+const USB_SETTING: u8 = 0;
 const USB_WRITE_FD: u8 = 0x01;
 const USB_UNLOCK_FD: u8 = 0x81;
 const USB_READ_FD: u8 = 0x84;
-const LED_DIM: u8 = 0x05;
-const LED_BRIGHT: u8 = 0x7F;
-const MIDI_CHANNEL: u8 = 0xB0;
-const MIDI_CHANNEL_LED: u8 = 0xB2;
-const MIDI_CHANNEL_HOTCUE: u8 = 0xB3;
+const USB_TIMEOUT: Duration = Duration::from_millis(50);
+
+const MIDI_CLIENT_NAME: &str = "MIDI Kontrol X1 Mk1";
 
 pub struct X1mk1<T: UsbContext> {
-    #[allow(dead_code)]
-    pub device: Device<T>,
-    pub handle: DeviceHandle<T>,
-    pub serial_number: String,
-    midi_conn_out: MidiOutputConnection,
-    midi_conn_in: Option<MidiInputConnection<()>>,
+    handle: DeviceHandle<T>,
     board: X1mk1Board,
-    usb_buffer: [u8; 24],
-    usb_timeout: Duration,
-    usb_endpoint: Endpoint,
-    led: [u8; 32],
-    led_hotcue: [u8; 16],
-    shift: u8,
-    hotcue: bool,
-}
-
-struct Endpoint {
-    config: u8,
-    interface: u8,
-    setting: u8,
-    address: u8,
+    midi_conn_out: MidiOutputConnection,
+    midi_rx: mpsc::Receiver<Vec<u8>>,
+    _midi_conn_in: MidiInputConnection<()>, // Prevents the connection from being dropped
 }
 
 impl<T: UsbContext> X1mk1<T> {
-    pub fn new(device: Device<T>, handle: DeviceHandle<T>, serial_number: String, yaml_config: YamlConfig) -> Self {
-        let midi_out = MidiOutput::new("MIDI Kontrol X1 Mk1").unwrap();
-        let midi_conn_out = midi_out.create_virtual(serial_number.as_str()).unwrap();
-        let board = X1mk1Board::from_yaml(&yaml_config);
-        let mut leds = [0x05; 32];
-        let led_hotcue = [0x05; 16];
-        leds[0] = 0x0C;
-        leds[31] = 0;
-        let usb_buffer = [0; 24];
-        let usb_endpoint = Endpoint {
-            address: USB_READ_FD,
-            config: 1,
-            interface: 0,
-            setting: 0,
-        };
+    /// Takes control of the device and creates its virtual MIDI ports.
+    pub fn new(
+        handle: DeviceHandle<T>,
+        name: &str,
+        board: X1mk1Board,
+    ) -> Result<Self, Box<dyn Error>> {
+        configure_endpoint(&handle)?;
 
-        Self {
-            device,
+        let midi_conn_out = MidiOutput::new(MIDI_CLIENT_NAME)?
+            .create_virtual(name)
+            .map_err(|e| format!("cannot create MIDI output: {e}"))?;
+
+        let (midi_tx, midi_rx) = mpsc::channel();
+        let mut midi_in = MidiInput::new(MIDI_CLIENT_NAME)?;
+        midi_in.ignore(Ignore::All); // MIDI clock, active sensing and sysex: useless for LEDs
+        let midi_conn_in = midi_in
+            .create_virtual(
+                name,
+                move |_stamp, message, _| {
+                    // Only fails while disconnecting, when LEDs don't matter anymore.
+                    let _ = midi_tx.send(message.to_vec());
+                },
+                (),
+            )
+            .map_err(|e| format!("cannot create MIDI input: {e}"))?;
+
+        Ok(Self {
             handle,
-            serial_number,
-            midi_conn_out,
-            midi_conn_in: None,
             board,
-            usb_buffer,
-            usb_timeout: Duration::from_millis(50),
-            usb_endpoint,
-            led: leds,
-            led_hotcue,
-            shift: 0,
-            hotcue: false,
-        }
+            midi_conn_out,
+            midi_rx,
+            _midi_conn_in: midi_conn_in,
+        })
     }
 
-    pub(crate) fn init(&mut self, sender: mpsc::Sender<Vec<u8>>) {
-        let midi_in = MidiInput::new("MIDI Kontrol X1 Mk1").unwrap();
-        let midi_conn_in = midi_in.create_virtual(
-            self.serial_number.as_str(),
-            move |_stamp, message, _| {
-                sender.send(message.to_vec()).unwrap();
-            }, ()).unwrap();
-        self.midi_conn_in = Some(midi_conn_in); // Prevents the connection from being dropped
-    }
+    /// Runs until the device is unplugged or stops working, so it always ends with an error.
+    pub fn run(&mut self) -> rusb::Result<()> {
+        let mut report = [0; REPORT_LEN];
 
-    pub(crate) fn read(&mut self) -> rusb::Result<()> {
-        println!("Reading from {}", self.serial_number);
-        let (midi_tx, midi_rx) = mpsc::channel::<Vec<u8>>();
-
-        self.init(midi_tx);
-        self.configure_endpoint()?;
-        self.update_leds();
+        self.update_leds()?;
         loop {
-            match midi_rx.try_recv() {
-                Ok(message) => {
-                    let i = message[1] as usize;
-                    if (0..32).contains(&i) {
-                        if message[0] == MIDI_CHANNEL_LED {
-                            self.led[i] = message[2];
-                        } else if message[0] == MIDI_CHANNEL_HOTCUE {
-                            self.led_hotcue[i] = if message[2] != 0 { LED_BRIGHT } else { LED_DIM };
-                        }
-                        self.update_leds();
-                    } else {
-                        eprintln!("Invalid LED index: {}", i)
-                    }
-                }
-                Err(_) => {}
+            if self.receive_midi() {
+                self.update_leds()?;
             }
-            match self.handle.read_bulk(self.usb_endpoint.address, &mut self.usb_buffer, self.usb_timeout) {
-                Ok(len) => {
-                    if len != self.usb_buffer.len() {
-                        // rusb crate consider partially read data as ok but we do not.
-                        continue;
-                    }
-                    self.read_state(self.usb_buffer);
-                }
-                Err(e) => {
-                    if e == rusb::Error::Timeout {
-                        // Weird timeout occurring when all knobs are at 0 position and no button is pressed.
-                        // We do not want to break because there's no need to call configure_endpoint again.
-                        continue;
-                    }
-                    return Err(e);
-                }
-            }
-            self.update_leds();
-        }
-    }
-
-    fn configure_endpoint(&mut self) -> rusb::Result<()> {
-        self.handle.set_active_configuration(self.usb_endpoint.config)?;
-        self.handle.claim_interface(self.usb_endpoint.interface)?;
-        self.handle.set_alternate_setting(self.usb_endpoint.interface, self.usb_endpoint.setting)?;
-        Ok(())
-    }
-
-    fn read_state(&mut self, buf: [u8; 24]) {
-        let mut binbyte: [[bool; 8]; 5] = [[false; 8]; 5];
-
-        hex2bool(buf[1], &mut binbyte[0]);
-        hex2bool(buf[2], &mut binbyte[1]);
-        hex2bool(buf[3], &mut binbyte[2]);
-        hex2bool(buf[4], &mut binbyte[3]);
-        hex2bool(buf[5], &mut binbyte[4]);
-
-        let new_shift = match self.board.buttons.get("SHIFT") {
-            Some(ButtonType::Hold(btn)) => binbyte[btn.read_i as usize][btn.read_j as usize] as u8,
-            _ => self.shift,
-        };
-        self.shift = new_shift;
-
-        for (ctrl_name, button_type) in &mut self.board.buttons {
-            match button_type {
-                ButtonType::Toggle(ref mut button) => {
-                    if self.hotcue && button.hotcue_ignore {
-                        continue;
-                    }
-                    button.curr = binbyte[button.read_i as usize][button.read_j as usize];
-                    if button.curr != button.prev {
-                        if button.curr {
-                            let _l = self.led[button.write_idx as usize];
-                            let _ = self.midi_conn_out.send(&[MIDI_CHANNEL + self.shift, button.midi_ctrl_ch, 127]);
-                            if ctrl_name.eq("HOTCUE") {
-                                self.hotcue = !self.hotcue;
-                                self.led[button.write_idx as usize] = if self.hotcue { LED_BRIGHT } else { LED_DIM };
-                            }
+            match self.handle.read_bulk(USB_READ_FD, &mut report, USB_TIMEOUT) {
+                Ok(REPORT_LEN) => {
+                    for message in self.board.handle_report(&report) {
+                        if let Err(e) = self.midi_conn_out.send(&message) {
+                            eprintln!("Error sending MIDI message {message:?}: {e}");
                         }
                     }
-                    button.prev = button.curr;
+                    self.update_leds()?;
                 }
-                ButtonType::Hold(ref mut button) => {
-                    if self.hotcue && button.hotcue_ignore {
-                        continue;
-                    }
-                    button.curr = binbyte[button.read_i as usize][button.read_j as usize];
-                    if button.curr == button.prev {
-                        continue;
-                    } else if button.curr {
-                        button.shift_on_press = self.shift;
-                        let channel = if ctrl_name.eq("SHIFT") { MIDI_CHANNEL } else { MIDI_CHANNEL + self.shift };
-                        let _ = self.midi_conn_out.send(&[channel, button.midi_ctrl_ch, 127]);
-                    } else {
-                        self.led[button.write_idx as usize] = LED_DIM;
-                        let channel = if ctrl_name.eq("SHIFT") { MIDI_CHANNEL } else { MIDI_CHANNEL + button.shift_on_press };
-                        let _ = self.midi_conn_out.send(&[channel, button.midi_ctrl_ch, 0]);
-                    }
-                    button.prev = button.curr;
-                }
-                ButtonType::Hotcue(ref mut button) => {
-                    if !self.hotcue {
-                        continue;
-                    }
-                    button.curr = binbyte[button.read_i as usize][button.read_j as usize];
-                    if button.curr == button.prev {
-                        continue;
-                    } else if button.curr {
-                        button.shift_on_press = self.shift;
-                        let _ = self.midi_conn_out.send(&[MIDI_CHANNEL_HOTCUE + self.shift, button.midi_ctrl_ch, 127]);
-                    } else {
-                        let _ = self.midi_conn_out.send(&[MIDI_CHANNEL_HOTCUE + button.shift_on_press, button.midi_ctrl_ch, 0]);
-                    }
-                    button.prev = button.curr;
-                }
-                ButtonType::Knob(ref mut knob) => {
-                    knob.curr = knob_to_midi(buf[knob.read_i as usize], buf[knob.read_j as usize]);
-                    if knob.curr != knob.prev {
-                        let _ = self.midi_conn_out.send(&[MIDI_CHANNEL + self.shift, knob.midi_ctrl_ch, knob.curr]);
-                    }
-                    knob.prev = knob.curr;
-                }
-                ButtonType::Encoder(ref mut encoder) => {
-                    let mut binnum = [0; 8];
-                    hex2bin(buf[encoder.read_i as usize], &mut binnum);
-                    match encoder.read_pos {
-                        's' => {
-                            encoder.curr = binnum[0] + binnum[1] * 2 + binnum[2] * 4 + binnum[3] * 8;
-                        }
-                        'e' => {
-                            encoder.curr = binnum[4] + binnum[5] * 2 + binnum[6] * 4 + binnum[7] * 8;
-                        }
-                        _ => panic!("Invalid read_pos"),
-                    }
-                    if encoder.curr != encoder.prev {
-                        // Clockwise init
-                        let mut velocity = 1;
-                        if (encoder.prev == 15 && encoder.curr == 0) || (encoder.prev == 0 && encoder.curr == 15) {
-                            // Full rotation special case
-                            velocity = if encoder.prev == 15 { 1 } else { 127 };
-                        } else if encoder.curr < encoder.prev {
-                            // Clockwise
-                            velocity = 127;
-                        }
-                        let _ = self.midi_conn_out.send(&[MIDI_CHANNEL + self.shift, encoder.midi_ctrl_ch, velocity]);
-                    }
-                    encoder.prev = encoder.curr;
-                }
+                // rusb crate consider partially read data as ok but we do not.
+                Ok(_) => {}
+                // Weird timeout occurring when all knobs are at 0 position and no button is pressed.
+                Err(rusb::Error::Timeout | rusb::Error::Interrupted) => {}
+                Err(e) => return Err(e),
             }
         }
     }
 
-    fn update_leds(&self) {
-        let mut led = self.led;
-        if self.hotcue {
-            for i in 9..25 {
-                led[i] = self.led_hotcue[i - 9];
-            }
+    /// Handles all pending messages at once: DJ softwares usually send LEDs in bursts.
+    fn receive_midi(&mut self) -> bool {
+        let mut received = false;
+        for message in self.midi_rx.try_iter() {
+            self.board.handle_midi(&message);
+            received = true;
         }
-        self.handle.write_bulk(USB_WRITE_FD, &led, self.usb_timeout).unwrap();
-        match self.handle.read_bulk(USB_UNLOCK_FD, &mut [0; 1], self.usb_timeout) {
+        received
+    }
+
+    fn update_leds(&self) -> rusb::Result<()> {
+        match self
+            .handle
+            .write_bulk(USB_WRITE_FD, &self.board.leds(), USB_TIMEOUT)
+        {
             Ok(_) => {}
+            // LEDs are sent after each report so they will be up to date soon.
+            Err(rusb::Error::Timeout) => {
+                eprintln!("Timeout while updating LEDs");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+        match self
+            .handle
+            .read_bulk(USB_UNLOCK_FD, &mut [0; 1], USB_TIMEOUT)
+        {
+            Ok(_) => Ok(()),
+            Err(rusb::Error::NoDevice) => Err(rusb::Error::NoDevice),
             Err(e) => {
                 eprintln!("Error reading from device: {:?}", e);
+                Ok(())
             }
-        };
+        }
     }
+}
+
+fn configure_endpoint<T: UsbContext>(handle: &DeviceHandle<T>) -> rusb::Result<()> {
+    // Linux has a driver for the X1 Mk1 (snd-usb-caiaq) which has to let it go first.
+    #[cfg(target_os = "linux")]
+    if handle.kernel_driver_active(USB_INTERFACE).unwrap_or(false) {
+        handle.detach_kernel_driver(USB_INTERFACE)?;
+    }
+
+    handle.set_active_configuration(USB_CONFIG)?;
+    handle.claim_interface(USB_INTERFACE)?;
+    handle.set_alternate_setting(USB_INTERFACE, USB_SETTING)
 }
