@@ -15,7 +15,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-14, runner: macos-14, target: aarch64-apple-darwin }
           - { os: macos-15, runner: macos-15, target: aarch64-apple-darwin }
           - { os: macos-26, runner: macos-26, target: aarch64-apple-darwin }
           # The runner with macOS 27 is named after its version of Xcode
